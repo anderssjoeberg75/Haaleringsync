@@ -20,7 +20,22 @@ Write-Host "Kompilerar HaaleSync.exe..."
     "$root\src\HaaleSync.cs"
 
 if ($LASTEXITCODE -ne 0) {
-    throw "Kompileringen misslyckades (kod $LASTEXITCODE)"
+    throw "Kompileringen av HaaleSync.exe misslyckades (kod $LASTEXITCODE)"
 }
 
 Write-Host "Klart! Byggde $root\HaaleSync.exe"
+
+Write-Host "Kompilerar HaaleSyncGui.exe..."
+& $csc /nologo /optimize+ /target:winexe /out:"$root\HaaleSyncGui.exe" `
+    /r:"$fx\System.Windows.Forms.dll" `
+    /r:"$fx\System.Drawing.dll" `
+    /r:"$fx\System.Security.dll" `
+    /r:"$fx\System.Web.Extensions.dll" `
+    "$root\src\RoburFormaClient.cs" `
+    "$root\src\HaaleSyncGui.cs"
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Kompileringen av HaaleSyncGui.exe misslyckades (kod $LASTEXITCODE)"
+}
+
+Write-Host "Klart! Byggde $root\HaaleSyncGui.exe"

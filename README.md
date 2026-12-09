@@ -48,7 +48,13 @@ All data slås ihop och sparas lokalt i:
 .\HaaleSync.exe live-spo2
 ```
 
-Du kan även dubbelklicka på `sync.bat` för att synka och öppna `dashboard.html` direkt.
+Du kan även dubbelklicka på `sync.bat` för att synka och öppna `dashboard.html` direkt, eller starta det grafiska gränssnittet:
+
+```powershell
+.\HaaleSyncGui.exe
+```
+
+I GUI:t kan du ange och spara din inloggning till `app.roburformaai.app` (krypterat lokalt med Windows DPAPI) samt starta synkronisering via knappen **Synka nu**.
 
 ## Bygga om från källkod
 

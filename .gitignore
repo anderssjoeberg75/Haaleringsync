@@ -2,8 +2,10 @@
 data/
 dashboard.html
 ring_address.txt
+roburforma_credentials.dat
 
-# Compiled binary (rebuild with .\build.ps1)
+# Compiled binaries (rebuild with .\build.ps1)
 HaaleSync.exe
+HaaleSyncGui.exe
 *.exe
 *.pdb
