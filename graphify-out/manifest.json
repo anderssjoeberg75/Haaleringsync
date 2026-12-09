@@ -1,0 +1,38 @@
+{
+  "build.ps1": {
+    "mtime": 1796833720.0679936,
+    "seen": 1796834789.1974778,
+    "ast_hash": "1cf179c1b04ef900bffb5916b3ef60f3",
+    "semantic_hash": "1cf179c1b04ef900bffb5916b3ef60f3"
+  },
+  "src/HaaleSync.cs": {
+    "mtime": 1796746586.0521812,
+    "seen": 1796834789.1974778,
+    "ast_hash": "d6b219702c81d458e3f88dbc4787d766",
+    "semantic_hash": "d6b219702c81d458e3f88dbc4787d766"
+  },
+  "src/HaaleSyncGui.cs": {
+    "mtime": 1796833754.542688,
+    "seen": 1796834789.1974778,
+    "ast_hash": "614d1e05fbc172f8b2da73c46cebd474",
+    "semantic_hash": "614d1e05fbc172f8b2da73c46cebd474"
+  },
+  "src/RoburFormaClient.cs": {
+    "mtime": 1796833692.9257977,
+    "seen": 1796834789.1974778,
+    "ast_hash": "e1e5ea842d03d37d8578ab1bfd172182",
+    "semantic_hash": "e1e5ea842d03d37d8578ab1bfd172182"
+  },
+  "PROTOCOL.md": {
+    "mtime": 1796746680.83263,
+    "seen": 1796843547.8851764,
+    "ast_hash": "3f3ce35c8872f3ba57442b30ee410d17",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1796833720.1626873,
+    "seen": 1796843547.8851764,
+    "ast_hash": "d30a847b40c4ea2f99886cbb69e28cc4",
+    "semantic_hash": ""
+  }
+}
