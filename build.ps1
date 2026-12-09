@@ -1,0 +1,26 @@
+$ErrorActionPreference = "Stop"
+$csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$winmd = "$env:SystemRoot\System32\WinMetadata"
+$fx = [System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+if (-not (Test-Path $csc)) {
+    throw "Hittade inte .NET Framework csc.exe vid $csc"
+}
+
+Write-Host "Kompilerar HaaleSync.exe..."
+& $csc /nologo /optimize+ /target:exe /out:"$root\HaaleSync.exe" `
+    /r:"$fx\System.Runtime.dll" `
+    /r:"$fx\System.Runtime.WindowsRuntime.dll" `
+    /r:"$fx\System.Runtime.InteropServices.WindowsRuntime.dll" `
+    /r:"$fx\System.Web.Extensions.dll" `
+    /r:"$winmd\Windows.Devices.winmd" `
+    /r:"$winmd\Windows.Foundation.winmd" `
+    /r:"$winmd\Windows.Storage.winmd" `
+    "$root\src\HaaleSync.cs"
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Kompileringen misslyckades (kod $LASTEXITCODE)"
+}
+
+Write-Host "Klart! Byggde $root\HaaleSync.exe"

@@ -1,0 +1,9 @@
+# Personal synced health data & generated dashboard
+data/
+dashboard.html
+ring_address.txt
+
+# Compiled binary (rebuild with .\build.ps1)
+HaaleSync.exe
+*.exe
+*.pdb
