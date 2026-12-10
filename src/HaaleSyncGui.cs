@@ -267,6 +267,57 @@ namespace HaaleSync.Gui
         }
     }
 
+    /// <summary>Liten dialog för tvåfaktorskoden (TOTP eller reservkod) vid inloggning.</summary>
+    internal static class MfaPrompt
+    {
+        public static string Show(IWin32Window owner)
+        {
+            using (var form = new Form())
+            {
+                form.Text = "Tvåfaktorskod";
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterParent;
+                form.MinimizeBox = false;
+                form.MaximizeBox = false;
+                form.ShowInTaskbar = false;
+                form.ClientSize = new Size(340, 150);
+                form.BackColor = Theme.Card;
+                form.ForeColor = Theme.Text;
+                form.Font = new Font("Segoe UI", 10F);
+
+                var label = new Label
+                {
+                    Text = "Ange koden från din autentiseringsapp\n(eller en reservkod) för app.roburformaai.app:",
+                    Location = new Point(16, 14),
+                    Size = new Size(310, 44),
+                    ForeColor = Theme.Text,
+                };
+                var box = new TextBox
+                {
+                    Location = new Point(16, 64),
+                    Size = new Size(308, 26),
+                    BackColor = Theme.InputBg,
+                    ForeColor = Theme.Text,
+                    BorderStyle = BorderStyle.FixedSingle,
+                };
+                var ok = new Button { Text = "Logga in", DialogResult = DialogResult.OK, Location = new Point(148, 106), Size = new Size(84, 30) };
+                var cancel = new Button { Text = "Avbryt", DialogResult = DialogResult.Cancel, Location = new Point(240, 106), Size = new Size(84, 30) };
+                foreach (var b in new[] { ok, cancel })
+                {
+                    b.FlatStyle = FlatStyle.Flat;
+                    b.BackColor = b == ok ? Theme.Accent : Theme.SecondaryBtn;
+                    b.ForeColor = Color.White;
+                    b.FlatAppearance.BorderColor = Theme.Border;
+                }
+                form.Controls.AddRange(new Control[] { label, box, ok, cancel });
+                form.AcceptButton = ok;
+                form.CancelButton = cancel;
+
+                return form.ShowDialog(owner) == DialogResult.OK ? box.Text.Trim() : null;
+            }
+        }
+    }
+
     public class MainForm : Form
     {
         private readonly string _baseDir;
@@ -954,10 +1005,10 @@ namespace HaaleSync.Gui
 
                     BeginInvoke(new Action(RefreshRingSummary));
 
-                    // Steg 2: Uppladdning mot app.roburformaai.app (placeholder tills backend byggs)
+                    // Steg 2: Inloggning och uppladdning av dygnsvärden till app.roburformaai.app
                     LogLine("Steg 2/2: Molnsynk mot app.roburformaai.app...");
                     string dataJson = Path.Combine(_baseDir, "data", "haale_data.json");
-                    var cloudRes = _client.SyncToCloud(creds, dataJson, LogLine);
+                    var cloudRes = _client.SyncToCloud(creds, dataJson, LogLine, AskMfaCode);
                     LogLine(cloudRes.Message);
 
                     if (localOk && cloudRes.Success)
@@ -973,6 +1024,14 @@ namespace HaaleSync.Gui
                     SetBusy(false, "Fel", Theme.Red, Theme.RedBg);
                 }
             });
+        }
+
+        /// <summary>Frågar efter tvåfaktorskoden på UI-tråden (anropas från synktråden).</summary>
+        private string AskMfaCode()
+        {
+            if (InvokeRequired)
+                return (string)Invoke(new Func<string>(AskMfaCode));
+            return MfaPrompt.Show(this);
         }
 
         private void ScanButton_Click(object sender, EventArgs e)

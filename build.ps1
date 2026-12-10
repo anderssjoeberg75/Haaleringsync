@@ -17,6 +17,7 @@ Write-Host "Kompilerar HaaleSync.exe..."
     /r:"$winmd\Windows.Devices.winmd" `
     /r:"$winmd\Windows.Foundation.winmd" `
     /r:"$winmd\Windows.Storage.winmd" `
+    "$root\src\HaaleModels.cs" `
     "$root\src\HaaleSync.cs"
 
 if ($LASTEXITCODE -ne 0) {
@@ -31,6 +32,9 @@ Write-Host "Kompilerar HaaleSyncGui.exe..."
     /r:"$fx\System.Drawing.dll" `
     /r:"$fx\System.Security.dll" `
     /r:"$fx\System.Web.Extensions.dll" `
+    /r:"$fx\System.Net.Http.dll" `
+    "$root\src\HaaleModels.cs" `
+    "$root\src\HaaleDailyAggregator.cs" `
     "$root\src\RoburFormaClient.cs" `
     "$root\src\HaaleSyncGui.cs"
 
