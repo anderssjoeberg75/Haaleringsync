@@ -56,6 +56,41 @@ Du kan även dubbelklicka på `sync.bat` för att synka och öppna `dashboard.ht
 
 I GUI:t kan du ange och spara din inloggning till `app.roburformaai.app` (krypterat lokalt med Windows DPAPI) samt starta synkronisering via knappen **Synka nu**.
 
+### Molnsynk till RoburformaAI
+
+**Synka nu** gör två steg:
+
+1. Läser ringen via BLE (`HaaleSync.exe sync`) och uppdaterar `data/haale_data.json`.
+2. Loggar in på `app.roburformaai.app` (`POST /api/auth/login`; har kontot tvåfaktor frågar appen efter koden), laddar upp de senaste 7 dagarnas **dygnsvärden** till `POST /api/datasources/haale_ring/ingest` och loggar sedan ut.
+
+Dygnsvärdena räknas fram ur ringens mätpunkter (`src/HaaleDailyAggregator.cs`) och servern skriver dem i samma tabeller och på samma sätt som Garmin-datakällan i Healthchat:
+
+| Ringdata | Skickas som | Sparas i (som Garmin) |
+|---|---|---|
+| Steg, kalorier, distans (summa) | `steps`, `calories`, `distance_m` | `daily_summary` (steg, aktiva kalorier), `daily_metrics.distance_m` |
+| Puls | `resting_hr` (snitt av lägsta 10 %), `avg_hr`, `max_hr` | `daily_summary.resting_hr`, `daily_metrics.hr_avg/hr_max` |
+| HRV (snitt) | `hrv_avg` | `hrv_data` (status "HAALE II") |
+| Stress (snitt/max) | `stress_avg`, `stress_max` | `stress_data` |
+| Hudtemperatur (snitt) | `skin_temp_avg` | `daily_metrics.skin_temperature_avg` |
+| SpO2 (snitt/lägsta) | `spo2_avg`, `spo2_lowest` | `daily_metrics.spo2_avg/spo2_lowest` |
+| Sömn (djup, lätt, REM, vaken) | `sleep.*_min` | `sleep_data` med beräknad sömnpoäng |
+
+Ringen fyller bara luckor: värden som Garmin eller en annan källa redan har skrivit för samma dag skrivs aldrig över.
+
+## Tester
+
+Logiken (dygnsaggregering, inloggning, tvåfaktor, uppladdning och utloggning) täcks av enhetstester i `tests/` utan nätverk (en fejkad `HttpMessageHandler`).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
+```
+
+På Linux/macOS med Mono:
+
+```bash
+tests/run-tests.sh
+```
+
 ## Bygga om från källkod
 
 ```powershell
