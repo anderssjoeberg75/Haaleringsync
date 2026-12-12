@@ -37,6 +37,9 @@ All data slås ihop och sparas lokalt i:
 # Skanna efter närliggande BLE-enheter
 .\HaaleSync.exe scan
 
+# Lista bara HAALE-ringar (maskinläsbart: RING<tab>MAC<tab>RSSI<tab>Namn)
+.\HaaleSync.exe scan --rings
+
 # Synka ringens klocka till datorns tid
 .\HaaleSync.exe set-time
 
@@ -55,6 +58,8 @@ Du kan även dubbelklicka på `sync.bat` för att synka och öppna `dashboard.ht
 ```
 
 I GUI:t kan du ange och spara din inloggning till `app.roburformaai.app` (krypterat lokalt med Windows DPAPI) samt starta synkronisering via knappen **Synka nu**.
+
+**Sök ring (BLE)** skannar efter alla HAALE-ringar i närheten och visar dem i en lista (namn, MAC och signalstyrka). Ringen du väljer sparas i `ring_address.txt` och är den som synkas med **Synka nu**.
 
 ### Molnsynk till RoburformaAI
 
