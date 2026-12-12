@@ -318,6 +318,70 @@ namespace HaaleSync.Gui
         }
     }
 
+    /// <summary>Dialog där användaren väljer vilken av de hittade HAALE-ringarna som ska synkas.</summary>
+    internal static class RingPicker
+    {
+        public static RingCandidate Show(IWin32Window owner, List<RingCandidate> rings, string currentAddress)
+        {
+            using (var form = new Form())
+            {
+                form.Text = "Välj ring";
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterParent;
+                form.MinimizeBox = false;
+                form.MaximizeBox = false;
+                form.ShowInTaskbar = false;
+                form.ClientSize = new Size(400, 270);
+                form.BackColor = Theme.Card;
+                form.ForeColor = Theme.Text;
+                form.Font = new Font("Segoe UI", 10F);
+
+                var label = new Label
+                {
+                    Text = "Hittade " + rings.Count + " HAALE-ring(ar). Välj den du vill synka:",
+                    Location = new Point(16, 14),
+                    Size = new Size(368, 22),
+                    ForeColor = Theme.Text,
+                };
+                var list = new ListBox
+                {
+                    Location = new Point(16, 42),
+                    Size = new Size(368, 170),
+                    BackColor = Theme.InputBg,
+                    ForeColor = Theme.Text,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    IntegralHeight = false,
+                };
+                int selected = 0;
+                for (int i = 0; i < rings.Count; i++)
+                {
+                    bool isCurrent = string.Equals(rings[i].Address, currentAddress, StringComparison.OrdinalIgnoreCase);
+                    list.Items.Add(HaaleRingScan.DisplayText(rings[i]) + (isCurrent ? "  ✓ nuvarande" : ""));
+                    if (isCurrent) selected = i;
+                }
+                list.SelectedIndex = selected;
+
+                var ok = new Button { Text = "Välj", DialogResult = DialogResult.OK, Location = new Point(208, 226), Size = new Size(84, 30) };
+                var cancel = new Button { Text = "Avbryt", DialogResult = DialogResult.Cancel, Location = new Point(300, 226), Size = new Size(84, 30) };
+                foreach (var b in new[] { ok, cancel })
+                {
+                    b.FlatStyle = FlatStyle.Flat;
+                    b.BackColor = b == ok ? Theme.Accent : Theme.SecondaryBtn;
+                    b.ForeColor = Color.White;
+                    b.FlatAppearance.BorderColor = Theme.Border;
+                }
+                list.DoubleClick += delegate { if (list.SelectedIndex >= 0) { form.DialogResult = DialogResult.OK; form.Close(); } };
+
+                form.Controls.AddRange(new Control[] { label, list, ok, cancel });
+                form.AcceptButton = ok;
+                form.CancelButton = cancel;
+
+                if (form.ShowDialog(owner) != DialogResult.OK || list.SelectedIndex < 0) return null;
+                return rings[list.SelectedIndex];
+            }
+        }
+    }
+
     public class MainForm : Form
     {
         private readonly string _baseDir;
@@ -335,7 +399,6 @@ namespace HaaleSync.Gui
         private Label _ringInfoLabel;
         private Label _lastSyncLabel;
         private RoundedButton _syncButton;
-        private RoundedButton _openDashButton;
         private RoundedButton _scanButton;
         private ProgressBar _progressBar;
         private RichTextBox _logBox;
@@ -656,41 +719,18 @@ namespace HaaleSync.Gui
             _progressBar.Margin = new Padding(0, 0, 0, 10);
             inner.Controls.Add(_progressBar);
 
-            var subBtns = new TableLayoutPanel();
-            subBtns.Dock = DockStyle.Top;
-            subBtns.Height = 34;
-            subBtns.BackColor = Theme.Card;
-            subBtns.ColumnCount = 2;
-            subBtns.RowCount = 1;
-            subBtns.Margin = new Padding(0);
-            subBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-            subBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-
-            _openDashButton = new RoundedButton();
-            _openDashButton.Text = "Öppna Dashboard";
-            _openDashButton.Font = new Font("Segoe UI", 9F);
-            _openDashButton.Dock = DockStyle.Fill;
-            _openDashButton.Margin = new Padding(0, 0, 5, 0);
-            _openDashButton.NormalColor = Theme.SecondaryBtn;
-            _openDashButton.HoverColor = Theme.SecondaryBtnHover;
-            _openDashButton.BorderColor = Theme.Border;
-            _openDashButton.ForeColor = Theme.Text;
-            _openDashButton.Click += OpenDashboard_Click;
-
             _scanButton = new RoundedButton();
             _scanButton.Text = "Sök ring (BLE)";
             _scanButton.Font = new Font("Segoe UI", 9F);
-            _scanButton.Dock = DockStyle.Fill;
-            _scanButton.Margin = new Padding(5, 0, 0, 0);
+            _scanButton.Dock = DockStyle.Top;
+            _scanButton.Height = 34;
+            _scanButton.Margin = new Padding(0);
             _scanButton.NormalColor = Theme.SecondaryBtn;
             _scanButton.HoverColor = Theme.SecondaryBtnHover;
             _scanButton.BorderColor = Theme.Border;
             _scanButton.ForeColor = Theme.Text;
             _scanButton.Click += ScanButton_Click;
-
-            subBtns.Controls.Add(_openDashButton, 0, 0);
-            subBtns.Controls.Add(_scanButton, 1, 0);
-            inner.Controls.Add(subBtns);
+            inner.Controls.Add(_scanButton);
 
             card.Controls.Add(inner);
             return card;
@@ -1046,17 +1086,30 @@ namespace HaaleSync.Gui
             }
 
             SetBusy(true, "Skannar...", Theme.AccentText, Theme.SecondaryBtn);
-            LogLine("--- Skannar efter närliggande BLE-enheter ---");
+            LogLine("--- Söker efter HAALE-ringar via BLE ---");
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    int exitCode = RunCliCommand(cliPath, "scan");
-                    if (exitCode == 0)
-                        SetBusy(false, "Redo", Theme.Green, Theme.GreenBg);
-                    else
+                    var rings = new List<RingCandidate>();
+                    int exitCode = RunCliCommand(cliPath, "scan --rings", delegate(string line)
+                    {
+                        var ring = HaaleRingScan.TryParseRingLine(line);
+                        if (ring == null) return false;
+                        rings.Add(ring);
+                        LogLine("  " + HaaleRingScan.DisplayText(ring));
+                        return true;
+                    });
+
+                    if (exitCode != 0)
+                    {
                         SetBusy(false, "Skannfel", Theme.Red, Theme.RedBg);
+                        return;
+                    }
+
+                    SetBusy(false, "Redo", Theme.Green, Theme.GreenBg);
+                    BeginInvoke(new Action(delegate { ChooseRing(rings); }));
                 }
                 catch (Exception ex)
                 {
@@ -1066,31 +1119,46 @@ namespace HaaleSync.Gui
             });
         }
 
-        private void OpenDashboard_Click(object sender, EventArgs e)
+        /// <summary>Visar hittade ringar och sparar den valda som ringen att synka.</summary>
+        private void ChooseRing(List<RingCandidate> rings)
         {
-            string dashPath = Path.Combine(_baseDir, "dashboard.html");
-            if (!File.Exists(dashPath))
+            if (rings.Count == 0)
             {
                 MessageBox.Show(
                     this,
-                    "Ingen dashboard.html hittades ännu. Kör en synkronisering med ringen först.",
-                    "Dashboard saknas",
+                    "Hittade ingen HAALE-ring. Kontrollera att ringen är laddad, i närheten och inte ansluten till mobilen.",
+                    "Ingen ring hittades",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
                 return;
             }
 
+            string current = null;
+            string cfgPath = Path.Combine(_baseDir, "ring_address.txt");
+            try { if (File.Exists(cfgPath)) current = File.ReadAllText(cfgPath).Trim(); } catch { }
+
+            var chosen = RingPicker.Show(this, rings, current);
+            if (chosen == null) return;
+
             try
             {
-                Process.Start(dashPath);
+                File.WriteAllText(cfgPath, chosen.Address);
+                _ringInfoLabel.Text = "Ring: " + chosen.Name + " (" + chosen.Address + ")  •  vald, synkas med Synka nu";
+                LogLine("Vald ring: " + HaaleRingScan.DisplayText(chosen));
             }
             catch (Exception ex)
             {
-                LogLine("Kunde inte öppna dashboard.html: " + ex.Message);
+                LogLine("Kunde inte spara vald ring: " + ex.Message);
             }
         }
 
         private int RunCliCommand(string exePath, string arguments)
+        {
+            return RunCliCommand(exePath, arguments, null);
+        }
+
+        /// <summary>Kör HaaleSync.exe; rader som <paramref name="lineHandler"/> tar hand om loggas inte rått.</summary>
+        private int RunCliCommand(string exePath, string arguments, Func<string, bool> lineHandler)
         {
             var psi = new ProcessStartInfo();
             psi.FileName = exePath;
@@ -1106,8 +1174,9 @@ namespace HaaleSync.Gui
                 proc.StartInfo = psi;
                 proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
                 {
-                    if (!string.IsNullOrWhiteSpace(ev.Data))
-                        LogLine("  " + ev.Data);
+                    if (string.IsNullOrWhiteSpace(ev.Data)) return;
+                    if (lineHandler != null && lineHandler(ev.Data)) return;
+                    LogLine("  " + ev.Data);
                 };
                 proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
                 {

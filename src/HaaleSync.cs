@@ -175,11 +175,7 @@ namespace HaaleSync
         {
             Console.WriteLine("Söker efter HAALE II via Bluetooth (" + seconds + "s)...");
             var hits = ScanBle(seconds);
-            var match = hits.FirstOrDefault(h =>
-                h.Name.IndexOf("HAALE", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                h.Name.IndexOf("R02", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                h.Name.IndexOf("R06", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                h.Name.IndexOf("R09", StringComparison.OrdinalIgnoreCase) >= 0);
+            var match = hits.FirstOrDefault(h => HaaleRingScan.IsHaaleName(h.Name));
 
             if (match != null)
             {
@@ -1155,7 +1151,7 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
             Console.WriteLine("HAALE II Sync App");
             Console.WriteLine("Användning:");
             Console.WriteLine("  HaaleSync.exe sync [--address MAC] [--days 7] [--open]");
-            Console.WriteLine("  HaaleSync.exe scan");
+            Console.WriteLine("  HaaleSync.exe scan [--rings]");
             Console.WriteLine("  HaaleSync.exe set-time [--address MAC]");
             Console.WriteLine("  HaaleSync.exe blink [--address MAC]");
             Console.WriteLine("  HaaleSync.exe live-hr [--address MAC]");
@@ -1168,6 +1164,7 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
             {
                 string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "sync";
                 string macArg = null;
+                bool ringsOnly = false;
                 int days = 7;
                 bool openDash = false;
 
@@ -1177,6 +1174,8 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                         macArg = args[++i];
                     else if ((args[i] == "--days" || args[i] == "-d") && i + 1 < args.Length)
                         int.TryParse(args[++i], out days);
+                    else if (args[i] == "--rings")
+                        ringsOnly = true;
                     else if (args[i] == "--open")
                         openDash = true;
                 }
@@ -1190,6 +1189,15 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                 if (cmd == "scan")
                 {
                     var hits = ScanBle(8);
+                    if (ringsOnly)
+                    {
+                        var rings = HaaleRingScan.SelectRings(hits.Select(h =>
+                            new RingCandidate { Address = FormatMac(h.Address), Name = h.Name, Rssi = h.Rssi }));
+                        Console.WriteLine("Hittade " + rings.Count + " HAALE-ring(ar).");
+                        foreach (var r in rings)
+                            Console.WriteLine(HaaleRingScan.FormatRingLine(r));
+                        return 0;
+                    }
                     Console.WriteLine("Hittade " + hits.Count + " BLE-enheter:");
                     foreach (var h in hits)
                         Console.WriteLine(string.Format("  {0}  {1,-22}  {2,4} dBm", FormatMac(h.Address), h.Name, h.Rssi));
