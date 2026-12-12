@@ -52,7 +52,7 @@ namespace HaaleSync
         public string Time { get; set; }
         public int TimeIndex { get; set; }
         public int Steps { get; set; }
-        public int Calories { get; set; }
+        public double Calories { get; set; }
         public int DistanceMeters { get; set; }
     }
 
@@ -72,6 +72,8 @@ namespace HaaleSync
         public int LightMinutes { get; set; }
         public int RemMinutes { get; set; }
         public int AwakeMinutes { get; set; }
+        public string Bedtime { get; set; }
+        public string WakeTime { get; set; }
         public List<SleepSegment> Segments { get; set; }
         public string RawHex { get; set; }
     }

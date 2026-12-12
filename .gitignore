@@ -6,6 +6,5 @@ roburforma_credentials.dat
 
 # Compiled binaries (rebuild with .\build.ps1)
 HaaleSync.exe
-HaaleSyncGui.exe
 *.exe
 *.pdb

@@ -24,46 +24,31 @@ All data slås ihop och sparas lokalt i:
 
 ## Användning
 
-```powershell
-# Synka all data från ringen (hittar automatiskt HAALE II eller använder sparad MAC)
-.\HaaleSync.exe sync
-
-# Synka och öppna dashboard.html automatiskt
-.\HaaleSync.exe sync --open
-
-# Ange specifik MAC-adress och antal dagar (1–14)
-.\HaaleSync.exe sync --address 32:32:43:33:BA:05 --days 7
-
-# Skanna efter närliggande BLE-enheter
-.\HaaleSync.exe scan
-
-# Synka ringens klocka till datorns tid
-.\HaaleSync.exe set-time
-
-# Få ringens LED att blinka ("hitta ringen")
-.\HaaleSync.exe blink
-
-# Starta realtidsmätning av puls eller SpO2
-.\HaaleSync.exe live-hr
-.\HaaleSync.exe live-spo2
-```
-
-Du kan även dubbelklicka på `sync.bat` för att synka och öppna `dashboard.html` direkt, eller starta det grafiska gränssnittet:
+Starta applikationen genom att dubbelklicka på `HaaleSync.exe` eller köra:
 
 ```powershell
-.\HaaleSyncGui.exe
+.\HaaleSync.exe
 ```
 
-I GUI:t kan du ange och spara din inloggning till `app.roburformaai.app` (krypterat lokalt med Windows DPAPI) samt starta synkronisering via knappen **Synka nu**.
+I gränssnittet kan du:
+- Ange och spara din inloggning till `app.roburformaai.app` (krypterat lokalt med Windows DPAPI)
+- Starta synkronisering via knappen **Synka nu**
+- Söka efter alla närliggande HAALE-ringar och välja vilken ring som ska synkas (valet sparas i `ring_address.txt` och används vid nästa synk)
+
+Den lokala översikten skapas som `dashboard.html` vid varje synk och kan öppnas direkt i webbläsaren.
 
 ### Molnsynk till RoburformaAI
 
 **Synka nu** gör två steg:
 
-1. Läser ringen via BLE (`HaaleSync.exe sync`) och uppdaterar `data/haale_data.json`.
-2. Loggar in på `app.roburformaai.app` (`POST /api/auth/login`; har kontot tvåfaktor frågar appen efter koden), laddar upp de senaste 7 dagarnas **dygnsvärden** till `POST /api/datasources/haale_ring/ingest` och loggar sedan ut.
+1. Läser ringen via BLE och uppdaterar `data/haale_data.json`, CSV-filerna och `dashboard.html`.
+2. Loggar in på `app.roburformaai.app` (`POST /api/auth/login`; har kontot tvåfaktor frågar appen efter koden), laddar upp **alla dagar som finns i `haale_data.json`** (max 400 dagar, automatiskt batchat) som dygnsvärden till `POST /api/datasources/haale_ring/ingest` och loggar sedan ut.
 
-Dygnsvärdena räknas fram ur ringens mätpunkter (`src/HaaleDailyAggregator.cs`) och servern skriver dem i samma tabeller och på samma sätt som Garmin-datakällan i Healthchat:
+Uppladdningen delas automatiskt i flera anrop vid behov (högst 31 dagar och 256 kB per anrop), loggar in igen om sessionen går ut och försöker om vid 429/5xx. Loggen visar varje batch och serverns svar (`dagar sparade`, `överhoppade`, `konflikter`). Dagar räknas i lokal tid, sömn/HRV/nattlig SpO2 hör till dagen du vaknar och värden som ringen saknar utelämnas helt (aldrig `0` eller `null` som platshållare). Kalorier skickas som **aktiva** kcal och sömnens `total_min` är djup + lätt + REM utan vaken tid.
+
+> **Ringen har begränsat historikdjup.** Puls, steg, stress och HRV finns för de senaste dagarna (oftast ca 5), medan sömn, SpO2 och hudtemperatur bara returneras för **senaste dygnet** i big data-svaret. Äldre sömn/SpO2/temperatur kan därför inte hämtas i efterhand – appen måste köras löpande för att bygga historik. Allt som väl finns i `haale_data.json` laddas nu upp.
+
+Dygnsvärdena räknas fram ur ringens mätpunkter (`src/HaaleDailyAggregator.cs`):
 
 | Ringdata | Skickas som | Sparas i (som Garmin) |
 |---|---|---|
@@ -75,7 +60,14 @@ Dygnsvärdena räknas fram ur ringens mätpunkter (`src/HaaleDailyAggregator.cs`
 | SpO2 (snitt/lägsta) | `spo2_avg`, `spo2_lowest` | `daily_metrics.spo2_avg/spo2_lowest` |
 | Sömn (djup, lätt, REM, vaken) | `sleep.*_min` | `sleep_data` med beräknad sömnpoäng |
 
-Ringen fyller bara luckor: värden som Garmin eller en annan källa redan har skrivit för samma dag skrivs aldrig över.
+Ringen fyller bara luckor så länge användaren inte har valt ringen som källa. Skiljer sig ringens och Garmins värden visas en konflikt i RoburformaAI under **Datakällor**, där användaren väljer vilken enhet som gäller. Antalet konflikter visas också i appens logg efter synken.
+
+### Felsäkerhet i synken
+
+- Stora BLE-ramar (sömn, SpO2, hudtemperatur) kontrolleras mot **CRC-16/MODBUS och full payload-längd** innan de tolkas. En trasig eller halv ram loggas och hoppas över i stället för att bli felaktiga mätvärden.
+- Ett sparat ringval som inte kan tolkas tas bort och loggas, varefter appen söker efter en ny ring.
+- Om den sparade inloggningen inte kan dekrypteras (t.ex. efter profilflytt) visas en varning i stället för tomma fält.
+- Aggregeringen loggar hur många värden som filtrerats bort utanför tillåtna intervall, varnar för misstänkt hög HRV och talar om när en natt bara innehåller vaken tid.
 
 ## Tester
 

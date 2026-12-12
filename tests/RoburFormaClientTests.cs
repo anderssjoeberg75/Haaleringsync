@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using HaaleSync.Gui;
@@ -24,17 +25,41 @@ namespace HaaleSync.Tests
 
         private readonly Dictionary<string, Func<Recorded, HttpResponseMessage>> _routes =
             new Dictionary<string, Func<Recorded, HttpResponseMessage>>();
+        private readonly Dictionary<string, Queue<Reply>> _sequences =
+            new Dictionary<string, Queue<Reply>>();
         public readonly List<Recorded> Requests = new List<Recorded>();
+
+        public class Reply
+        {
+            public HttpStatusCode Status;
+            public string Json;
+            public string SetCookie;
+
+            public Reply(HttpStatusCode status, string json, string setCookie = null)
+            {
+                Status = status;
+                Json = json;
+                SetCookie = setCookie;
+            }
+
+            internal HttpResponseMessage Build()
+            {
+                var res = new HttpResponseMessage(Status) { Content = new StringContent(Json ?? "", Encoding.UTF8, "application/json") };
+                if (SetCookie != null)
+                    res.Headers.Add("Set-Cookie", SetCookie);
+                return res;
+            }
+        }
 
         public void On(string path, HttpStatusCode status, string json, string setCookie = null)
         {
-            _routes[path] = delegate
-            {
-                var res = new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
-                if (setCookie != null)
-                    res.Headers.Add("Set-Cookie", setCookie);
-                return res;
-            };
+            _routes[path] = delegate { return new Reply(status, json, setCookie).Build(); };
+        }
+
+        /// <summary>Svarar med angivna svar i tur och ordning för en sökväg.</summary>
+        public void OnSequence(string path, params Reply[] replies)
+        {
+            _sequences[path] = new Queue<Reply>(replies);
         }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -49,10 +74,15 @@ namespace HaaleSync.Tests
                     rec.Headers[h.Key] = string.Join("; ", h.Value.ToArray());
             }
             Requests.Add(rec);
+            HttpResponseMessage response;
+            Queue<Reply> sequence;
             Func<Recorded, HttpResponseMessage> route;
-            var response = _routes.TryGetValue(rec.Path, out route)
-                ? route(rec)
-                : new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{\"detail\":\"Not Found\"}") };
+            if (_sequences.TryGetValue(rec.Path, out sequence) && sequence.Count > 0)
+                response = sequence.Dequeue().Build();
+            else if (_routes.TryGetValue(rec.Path, out route))
+                response = route(rec);
+            else
+                response = new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{\"detail\":\"Not Found\"}") };
             var tcs = new TaskCompletionSource<HttpResponseMessage>();
             tcs.SetResult(response);
             return tcs.Task;
@@ -213,6 +243,24 @@ namespace HaaleSync.Tests
             return path;
         }
 
+        static string WriteDataFile(int dayCount)
+        {
+            var db = new SyncDatabase();
+            for (int i = 0; i < dayCount; i++)
+            {
+                string date = DateTime.Today.AddDays(-i).ToString("yyyy-MM-dd");
+                db.Steps[date + " 08:00"] = new StepInterval { Date = date, Time = "08:00", Steps = 1000 + i };
+            }
+            string path = Path.Combine(Path.GetTempPath(), "haale_test_" + Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(path, new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(db));
+            return path;
+        }
+
+        static int DateCount(string body)
+        {
+            return Regex.Matches(body ?? "", "\"date\":").Count;
+        }
+
         [Test]
         public static void SyncToCloudLogsInUploadsTheDaysAndLogsOut()
         {
@@ -292,9 +340,160 @@ namespace HaaleSync.Tests
             string path = WriteDataFile();
             try
             {
-                var result = new RoburFormaClient(fake).SyncToCloud(Creds(), path, null, null);
+                var result = new RoburFormaClient(fake, delegate { }).SyncToCloud(Creds(), path, null, null);
                 Assert.False(result.Success);
                 Assert.Equal("/api/auth/logout", fake.Requests.Last().Path);
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void SyncToCloudSplitsMoreThan31DaysIntoSeveralRequests()
+        {
+            var fake = SignedInServer();
+            string path = WriteDataFile(32);
+            try
+            {
+                var result = new RoburFormaClient(fake).SyncToCloud(Creds(), path, null, null, 32);
+                Assert.True(result.Success, result.Message);
+
+                var ingest = fake.Requests.Where(r => r.Path == "/api/datasources/haale_ring/ingest").ToList();
+                Assert.Equal(2, ingest.Count);
+                Assert.Equal(31, DateCount(ingest[0].Body));
+                Assert.Equal(1, DateCount(ingest[1].Body));
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void SyncToCloudRetriesServerErrorsWithBackoff()
+        {
+            var fake = new FakeHandler();
+            fake.On("/api/auth/login", HttpStatusCode.OK, "{\"status\":\"success\"}", SessionCookie);
+            fake.OnSequence("/api/datasources/haale_ring/ingest",
+                new FakeHandler.Reply(HttpStatusCode.InternalServerError, "{\"detail\":\"Serverfel\"}"),
+                new FakeHandler.Reply((HttpStatusCode)429, "{\"detail\":\"För många anrop.\"}"),
+                new FakeHandler.Reply(HttpStatusCode.OK, "{\"status\":\"success\",\"days\":1,\"skipped\":0,\"conflicts\":0}"));
+            fake.On("/api/auth/logout", HttpStatusCode.OK, "{\"status\":\"success\"}");
+            string path = WriteDataFile();
+            try
+            {
+                var waits = new List<TimeSpan>();
+                var client = new RoburFormaClient(fake, waits.Add);
+                var result = client.SyncToCloud(Creds(), path, null, null);
+
+                Assert.True(result.Success, result.Message);
+                Assert.Equal(3, fake.Requests.Count(r => r.Path == "/api/datasources/haale_ring/ingest"));
+                Assert.Equal(2, waits.Count);
+                Assert.Equal(TimeSpan.FromSeconds(30), waits[0]);
+                Assert.Equal(TimeSpan.FromMinutes(2), waits[1]);
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void SyncToCloudLogsInAgainOn401AndResends()
+        {
+            var fake = new FakeHandler();
+            fake.On("/api/auth/login", HttpStatusCode.OK, "{\"status\":\"success\"}", SessionCookie);
+            fake.OnSequence("/api/datasources/haale_ring/ingest",
+                new FakeHandler.Reply(HttpStatusCode.Unauthorized, "{\"detail\":\"Sessionen har gått ut.\"}"),
+                new FakeHandler.Reply(HttpStatusCode.OK, "{\"status\":\"success\",\"days\":1,\"skipped\":0,\"conflicts\":0}"));
+            fake.On("/api/auth/logout", HttpStatusCode.OK, "{\"status\":\"success\"}");
+            string path = WriteDataFile();
+            try
+            {
+                var result = new RoburFormaClient(fake).SyncToCloud(Creds(), path, null, null);
+
+                Assert.True(result.Success, result.Message);
+                Assert.Equal(2, fake.Requests.Count(r => r.Path == "/api/auth/login"));
+                Assert.Equal(2, fake.Requests.Count(r => r.Path == "/api/datasources/haale_ring/ingest"));
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void SyncToCloudSplitsOn413()
+        {
+            var fake = new FakeHandler();
+            fake.On("/api/auth/login", HttpStatusCode.OK, "{\"status\":\"success\"}", SessionCookie);
+            fake.OnSequence("/api/datasources/haale_ring/ingest",
+                new FakeHandler.Reply((HttpStatusCode)413, "{\"detail\":\"För stort anrop.\"}"),
+                new FakeHandler.Reply(HttpStatusCode.OK, "{\"status\":\"success\",\"days\":1,\"skipped\":0,\"conflicts\":0}"),
+                new FakeHandler.Reply(HttpStatusCode.OK, "{\"status\":\"success\",\"days\":1,\"skipped\":0,\"conflicts\":0}"));
+            fake.On("/api/auth/logout", HttpStatusCode.OK, "{\"status\":\"success\"}");
+            string path = WriteDataFile(2);
+            try
+            {
+                var result = new RoburFormaClient(fake).SyncToCloud(Creds(), path, null, null);
+
+                Assert.True(result.Success, result.Message);
+                var ingest = fake.Requests.Where(r => r.Path == "/api/datasources/haale_ring/ingest").ToList();
+                Assert.Equal(3, ingest.Count);
+                Assert.Equal(1, DateCount(ingest[1].Body));
+                Assert.Equal(1, DateCount(ingest[2].Body));
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void SyncToCloudReportsConflicts()
+        {
+            var fake = SignedInServer();
+            fake.On("/api/datasources/haale_ring/ingest", HttpStatusCode.OK,
+                "{\"status\":\"success\",\"days\":1,\"skipped\":0,\"conflicts\":4,\"written\":{}}");
+            string path = WriteDataFile();
+            try
+            {
+                var result = new RoburFormaClient(fake).SyncToCloud(Creds(), path, null, null);
+                Assert.True(result.Success, result.Message);
+                Assert.Contains("4 värden skiljer sig från Garmin", result.Message);
+                Assert.Contains("Datakällor", result.Message);
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void ResendsTheLastThreeDaysPlusToday()
+        {
+            Assert.Equal(4, RoburFormaClient.DefaultSyncDays);
+        }
+
+        [Test]
+        public static void RetryLogsTheServersErrorMessage()
+        {
+            var fake = new FakeHandler();
+            fake.On("/api/auth/login", HttpStatusCode.OK, "{\"status\":\"success\"}", SessionCookie);
+            fake.OnSequence("/api/datasources/haale_ring/ingest",
+                new FakeHandler.Reply(HttpStatusCode.InternalServerError, "{\"detail\":\"Databasen är låst\"}"),
+                new FakeHandler.Reply(HttpStatusCode.OK, "{\"status\":\"success\",\"days\":1,\"skipped\":0,\"conflicts\":0}"));
+            fake.On("/api/auth/logout", HttpStatusCode.OK, "{\"status\":\"success\"}");
+            string path = WriteDataFile();
+            try
+            {
+                var logs = new List<string>();
+                var result = new RoburFormaClient(fake, delegate { }).SyncToCloud(Creds(), path, logs.Add, null);
+
+                Assert.True(result.Success, result.Message);
+                Assert.Contains("Databasen är låst", string.Join("\n", logs.ToArray()));
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Test]
+        public static void SyncToCloudUploadsEveryLocalDayWhenAskedForAllHistory()
+        {
+            var fake = SignedInServer();
+            string path = WriteDataFile(5);
+            try
+            {
+                var result = new RoburFormaClient(fake).SyncToCloud(
+                    Creds(), path, null, null, RoburFormaClient.AllHistoryDays);
+
+                Assert.True(result.Success, result.Message);
+                var ingest = fake.Requests.Where(r => r.Path == "/api/datasources/haale_ring/ingest").ToList();
+                Assert.Equal(1, ingest.Count, "one batch");
+                Assert.Equal(5, DateCount(ingest[0].Body), "all five days");
             }
             finally { File.Delete(path); }
         }

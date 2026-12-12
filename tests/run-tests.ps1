@@ -13,6 +13,11 @@ $out = Join-Path $env:TEMP "HaaleSync.Tests.exe"
     "$root\src\HaaleModels.cs" `
     "$root\src\HaaleDailyAggregator.cs" `
     "$root\src\RoburFormaClient.cs" `
+    "$root\src\SyncOrchestrator.cs" `
+    "$root\src\RingSelection.cs" `
+    "$root\src\AppInfo.cs" `
+    "$root\src\RingValueNormalization.cs" `
+    "$root\src\BigFrameValidator.cs" `
     "$root\tests\*.cs"
 if ($LASTEXITCODE -ne 0) { throw "Kompileringen av testerna misslyckades (kod $LASTEXITCODE)" }
 

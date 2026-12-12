@@ -131,5 +131,207 @@ namespace HaaleSync.Tests
             Assert.False(json.Contains("\"steps\""), "steps left out");
             Assert.False(json.Contains("\"sleep\""), "sleep left out");
         }
+
+        [Test]
+        public static void SleepTotalIsDeepLightAndRemWithoutAwake()
+        {
+            var db = DbWithOneDay();
+            db.Sleep["2026-12-09"] = new SleepNight
+            {
+                Date = "2026-12-09",
+                TotalMinutes = 475, // ringens total inkluderar vaken tid
+                DeepMinutes = 80,
+                LightMinutes = 250,
+                RemMinutes = 120,
+                AwakeMinutes = 25,
+            };
+
+            var sleep = HaaleDailyAggregator.Aggregate(db, 7, Today).Single().Sleep;
+            Assert.Equal(450, sleep.TotalMinutes, "total = djup + lätt + REM");
+        }
+
+        [Test]
+        public static void SleepWithOnlyAwakeMinutesIsLeftOut()
+        {
+            var db = new SyncDatabase();
+            AddSample(db.HeartRate, "2026-12-09", "08:00", 61);
+            db.Sleep["2026-12-09"] = new SleepNight { Date = "2026-12-09", TotalMinutes = 20, AwakeMinutes = 20 };
+
+            var day = HaaleDailyAggregator.Aggregate(db, 7, Today).Single();
+            Assert.Null(day.Sleep, "sleep");
+            Assert.False(HaaleDailyAggregator.ToJson(new List<RingDay> { day }, null).Contains("\"sleep\""), "sleep left out");
+        }
+
+        [Test]
+        public static void OutOfRangeValuesAreIgnored()
+        {
+            var db = new SyncDatabase();
+            AddSample(db.HeartRate, "2026-12-09", "08:00", 300);
+            AddSample(db.Hrv, "2026-12-09", "02:00", 500);
+            AddSample(db.Stress, "2026-12-09", "10:00", 120);
+            AddSample(db.SkinTemperature, "2026-12-09", "02:00", 50);
+            AddSample(db.SpO2, "2026-12-09", "02:00", 120);
+            db.Steps["2026-12-09 08:00"] = new StepInterval { Date = "2026-12-09", Time = "08:00", Steps = 100 };
+
+            var day = HaaleDailyAggregator.Aggregate(db, 7, Today).Single();
+            Assert.Null(day.RestingHr, "hr");
+            Assert.Null(day.HrvAvg, "hrv");
+            Assert.Null(day.StressAvg, "stress");
+            Assert.Null(day.SkinTempAvg, "temp");
+            Assert.Null(day.Spo2Avg, "spo2");
+        }
+
+        [Test]
+        public static void LogsFilteredOutOfRangeValues()
+        {
+            var db = new SyncDatabase();
+            AddSample(db.HeartRate, "2026-12-09", "08:00", 61);
+            AddSample(db.Hrv, "2026-12-09", "02:00", 500);
+            AddSample(db.Stress, "2026-12-09", "10:00", 0);
+            AddSample(db.Stress, "2026-12-09", "11:00", 120);
+            AddSample(db.SpO2, "2026-12-09", "02:00", 120);
+
+            var log = new List<string>();
+            HaaleDailyAggregator.Aggregate(db, 7, Today, log.Add);
+            string text = string.Join("\n", log);
+
+            Assert.Contains("utanför tillåtet intervall", text);
+            Assert.Contains("HRV: 1", text);
+            Assert.Contains("stress: 1", text);
+            Assert.Contains("SpO2: 1", text);
+        }
+
+        [Test]
+        public static void LogsSuspiciousHrvButKeepsTheValue()
+        {
+            var db = new SyncDatabase();
+            AddSample(db.Hrv, "2026-12-09", "02:00", 250);
+
+            var log = new List<string>();
+            var day = HaaleDailyAggregator.Aggregate(db, 7, Today, log.Add).Single();
+
+            Assert.Near(250, day.HrvAvg, 0.01, "hrv");
+            string text = string.Join("\n", log);
+            Assert.Contains("misstänkt högt", text);
+            Assert.Contains("250", text);
+        }
+
+        [Test]
+        public static void LogsNightWithoutRealSleep()
+        {
+            var db = new SyncDatabase();
+            AddSample(db.HeartRate, "2026-12-09", "08:00", 61);
+            db.Sleep["2026-12-09"] = new SleepNight { Date = "2026-12-09", TotalMinutes = 20, AwakeMinutes = 20 };
+
+            var log = new List<string>();
+            HaaleDailyAggregator.Aggregate(db, 7, Today, log.Add);
+
+            Assert.Contains("saknar faktisk sömn", string.Join("\n", log));
+        }
+
+        [Test]
+        public static void HeartRateIncludesMinHrInDayAndJson()
+        {
+            var days = HaaleDailyAggregator.Aggregate(DbWithOneDay(), 7, Today);
+            var day = days.Single();
+            Assert.Equal(52, day.MinHr, "min_hr");
+
+            string json = HaaleDailyAggregator.ToJson(days, null);
+            Assert.Contains("\"min_hr\":52", json);
+        }
+
+        [Test]
+        public static void StressSamplesProduceZoneDurationsInMinutes()
+        {
+            var db = new SyncDatabase();
+            string d = "2026-12-09";
+            AddSample(db.Stress, d, "08:00", 20);  // rest (1-25) -> 30 min
+            AddSample(db.Stress, d, "08:30", 25);  // rest (1-25) -> 30 min (total 60)
+            AddSample(db.Stress, d, "09:00", 40);  // low (26-50) -> 30 min
+            AddSample(db.Stress, d, "09:30", 65);  // medium (51-75) -> 30 min
+            AddSample(db.Stress, d, "10:00", 85);  // high (76-100) -> 30 min
+
+            var days = HaaleDailyAggregator.Aggregate(db, 7, Today);
+            var day = days.Single();
+            Assert.Equal(60, day.StressRestMinutes, "rest");
+            Assert.Equal(30, day.StressLowMinutes, "low");
+            Assert.Equal(30, day.StressMediumMinutes, "medium");
+            Assert.Equal(30, day.StressHighMinutes, "high");
+
+            string json = HaaleDailyAggregator.ToJson(days, null);
+            Assert.Contains("\"stress_rest_min\":60", json);
+            Assert.Contains("\"stress_low_min\":30", json);
+            Assert.Contains("\"stress_medium_min\":30", json);
+            Assert.Contains("\"stress_high_min\":30", json);
+        }
+
+        [Test]
+        public static void SleepExtractsBedtimeWakeTimeAwakeCountAndSegmentsFromRawHex()
+        {
+            var db = new SyncDatabase();
+            string d = "2026-12-09";
+            db.Sleep[d] = new SleepNight
+            {
+                Date = d,
+                TotalMinutes = 522,
+                DeepMinutes = 112,
+                LightMinutes = 289,
+                RemMinutes = 121,
+                AwakeMinutes = 15,
+                // Real header from HAALE II: start=0x0551 (1361 -> 22:41), end=0x01CA (458 -> 07:38)
+                RawHex = "00-34-51-05-CA-01-02-26-05-04-03-27-05-07",
+                Segments = new List<SleepSegment>
+                {
+                    new SleepSegment { Stage = "Light", StageCode = 2, DurationMinutes = 38 },
+                    new SleepSegment { Stage = "Awake", StageCode = 5, DurationMinutes = 4 },
+                    new SleepSegment { Stage = "Deep", StageCode = 3, DurationMinutes = 39 },
+                    new SleepSegment { Stage = "Awake", StageCode = 5, DurationMinutes = 7 },
+                },
+            };
+
+            var days = HaaleDailyAggregator.Aggregate(db, 7, Today);
+            var sleep = days.Single().Sleep;
+            Assert.Equal("22:41", sleep.Bedtime, "bedtime");
+            Assert.Equal("07:38", sleep.WakeTime, "wake_time");
+            Assert.Equal(2, sleep.AwakeCount, "awake_count");
+            Assert.Equal(4, sleep.Segments.Count, "segments");
+
+            string json = HaaleDailyAggregator.ToJson(days, null);
+            Assert.Contains("\"bedtime\":\"22:41\"", json);
+            Assert.Contains("\"wake_time\":\"07:38\"", json);
+            Assert.Contains("\"awake_count\":2", json);
+            Assert.Contains("\"segments\":[{\"stage\":\"Light\",\"min\":38}", json);
+        }
+
+        [Test]
+        public static void PayloadIncludesDeviceBatteryAndSyncTimestamp()
+        {
+            var db = DbWithOneDay();
+            db.LastSyncedAt = "2026-12-09 21:15:00";
+            db.Device = new DeviceInfoData
+            {
+                Name = "HAALE II",
+                MacAddress = "32:32:43:33:BA:05",
+                HardwareRevision = "RT01HI_V1.0",
+                FirmwareRevision = "RT01HI_1.00.08_251217",
+            };
+            db.Battery = new BatteryData
+            {
+                Percent = 87,
+                Charging = false,
+                MeasuredAt = "2026-12-09T21:15:00",
+            };
+
+            var days = HaaleDailyAggregator.Aggregate(db, 7, Today);
+            string json = HaaleDailyAggregator.ToJson(days, db.Device, db.Battery, db.LastSyncedAt);
+            Assert.Contains("\"name\":\"HAALE II\"", json);
+            Assert.Contains("\"firmware\":\"RT01HI_1.00.08_251217\"", json);
+            Assert.Contains("\"hardware\":\"RT01HI_V1.0\"", json);
+            Assert.Contains("\"mac\":\"32:32:43:33:BA:05\"", json);
+            Assert.Contains("\"battery_pct\":87", json);
+            Assert.Contains("\"charging\":false", json);
+            Assert.Contains("\"battery_measured_at\":\"2026-12-09T21:15:00\"", json);
+            Assert.Contains("\"last_synced_at\":\"2026-12-09 21:15:00\"", json);
+        }
     }
 }

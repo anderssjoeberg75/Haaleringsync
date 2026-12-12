@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace HaaleSync.Gui
@@ -46,6 +47,17 @@ namespace HaaleSync.Gui
 
         public static RoburFormaCredentials Load(string baseDir)
         {
+            string ignored;
+            return Load(baseDir, out ignored);
+        }
+
+        /// <summary>
+        /// Läser sparade uppgifter. <paramref name="error"/> får en förklaring om filen finns
+        /// men inte kan dekrypteras (t.ex. efter profilflytt eller användarbyte).
+        /// </summary>
+        public static RoburFormaCredentials Load(string baseDir, out string error)
+        {
+            error = null;
             string path = GetStorePath(baseDir);
             if (!File.Exists(path))
                 return new RoburFormaCredentials();
@@ -65,6 +77,7 @@ namespace HaaleSync.Gui
             }
             catch
             {
+                error = "Kunde inte läsa sparad inloggning. Den kan ha skapats av en annan Windows-användare eller flyttats hit. Ange uppgifterna igen och spara.";
                 return new RoburFormaCredentials();
             }
         }
@@ -106,7 +119,10 @@ namespace HaaleSync.Gui
         public bool Success { get; set; }
         public int Days { get; set; }
         public int Skipped { get; set; }
+        public int Conflicts { get; set; }
+        public int StatusCode { get; set; }
         public string Message { get; set; }
+        public string ResponseBody { get; set; }
     }
 
     /// <summary>
@@ -127,19 +143,38 @@ namespace HaaleSync.Gui
         public const string MfaVerifyPath = "/api/auth/mfa/verify";
         public const string LogoutPath = "/api/auth/logout";
         public const string IngestPath = "/api/datasources/haale_ring/ingest";
-        public const int DefaultSyncDays = 7;
+        /// <summary>Senaste tre dagarna plus dagens hittills skickas om vid en vanlig synk.</summary>
+        public const int DefaultSyncDays = 4;
+        /// <summary>All historik som finns i haale_data.json (API:t tillåter max 400 dagar).</summary>
+        public const int AllHistoryDays = MaxHistoryDays;
+        public const int MaxDaysPerRequest = 31;
+        public const int MaxBytesPerRequest = 256 * 1024;
+        public const int MaxHistoryDays = 400;
+
+        private static readonly TimeSpan[] RetryDelays =
+        {
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromMinutes(2),
+            TimeSpan.FromMinutes(10),
+        };
 
         private readonly HttpClient _http;
+        private readonly Action<TimeSpan> _delay;
         private string _session;
 
         public RoburFormaClient() : this(CreateDefaultHandler())
         {
         }
 
-        public RoburFormaClient(HttpMessageHandler handler)
+        public RoburFormaClient(HttpMessageHandler handler) : this(handler, Thread.Sleep)
+        {
+        }
+
+        public RoburFormaClient(HttpMessageHandler handler, Action<TimeSpan> delay)
         {
             _http = new HttpClient(handler);
             _http.Timeout = TimeSpan.FromSeconds(60);
+            _delay = delay ?? Thread.Sleep;
         }
 
         private static HttpMessageHandler CreateDefaultHandler()
@@ -219,15 +254,24 @@ namespace HaaleSync.Gui
                 return new UploadResult { Success = false, Message = "Inte inloggad." };
             ApiResponse res = Post(baseUrl, IngestPath, json);
             if (res.Error != null)
-                return new UploadResult { Success = false, Message = res.Error };
+                return new UploadResult { Success = false, Message = res.Error, StatusCode = res.StatusCode, ResponseBody = res.Text };
             if (!res.Ok)
-                return new UploadResult { Success = false, Message = res.Detail("Uppladdningen misslyckades") };
+                return new UploadResult
+                {
+                    Success = false,
+                    StatusCode = res.StatusCode,
+                    Message = res.Detail("Uppladdningen misslyckades"),
+                    ResponseBody = res.Text,
+                };
             return new UploadResult
             {
                 Success = true,
+                StatusCode = res.StatusCode,
                 Days = ToInt(res.Field("days")),
                 Skipped = ToInt(res.Field("skipped")),
+                Conflicts = ToInt(res.Field("conflicts")),
                 Message = "Uppladdning klar.",
+                ResponseBody = res.Text,
             };
         }
 
@@ -248,11 +292,12 @@ namespace HaaleSync.Gui
         // --- Hela molnsynken ---------------------------------------------------------------------
 
         /// <summary>
-        /// Loggar in, laddar upp de senaste dagarnas dygnsvärden från haale_data.json och loggar ut.
+        /// Loggar in, laddar upp dygnsvärdena från haale_data.json (senaste 3 dagarna plus idag
+        /// som standard) i batchar om högst 31 dagar och loggar ut.
         /// askMfaCode anropas om kontot har tvåfaktor; null/tom kod avbryter.
         /// </summary>
         public RoburFormaSyncResult SyncToCloud(RoburFormaCredentials creds, string dataJsonPath,
-            Action<string> log, Func<string> askMfaCode)
+            Action<string> log, Func<string> askMfaCode, int days = DefaultSyncDays)
         {
             if (log == null)
                 log = delegate { };
@@ -263,50 +308,175 @@ namespace HaaleSync.Gui
             if (string.IsNullOrEmpty(dataJsonPath) || !File.Exists(dataJsonPath))
                 return Fail("Ingen lokal haale_data.json hittades – synka ringen först.");
 
-            List<RingDay> days;
+            int requestedDays = Math.Max(1, Math.Min(days, MaxHistoryDays));
+            List<RingDay> ringDays;
             SyncDatabase db;
             try
             {
                 var ser = new JavaScriptSerializer { MaxJsonLength = 50 * 1024 * 1024 };
                 db = ser.Deserialize<SyncDatabase>(File.ReadAllText(dataJsonPath, Encoding.UTF8));
-                days = HaaleDailyAggregator.Aggregate(db, DefaultSyncDays, DateTime.Today);
+                ringDays = HaaleDailyAggregator.Aggregate(db, requestedDays, DateTime.Today, log);
             }
             catch (Exception ex)
             {
                 return Fail("Kunde inte läsa haale_data.json: " + ex.Message);
             }
-            if (days.Count == 0)
-                return Fail("Inga ringvärden från de senaste " + DefaultSyncDays + " dagarna att ladda upp.");
+            if (ringDays.Count == 0)
+                return Fail("Inga ringvärden från de senaste " + requestedDays + " dagarna att ladda upp.");
 
             string baseUrl = string.IsNullOrWhiteSpace(creds.BaseUrl) ? DefaultBaseUrl : creds.BaseUrl.Trim();
             log("Loggar in på " + baseUrl + " som " + creds.Email.Trim() + "...");
-            LoginResult login = Login(baseUrl, creds.Email, creds.Password);
-            if (login.Status == LoginStatus.MfaRequired)
-            {
-                string code = askMfaCode != null ? askMfaCode() : null;
-                if (string.IsNullOrWhiteSpace(code))
-                    return Fail("Inloggningen avbröts: tvåfaktorskod krävs.");
-                login = VerifyMfa(baseUrl, login.ChallengeId, code);
-            }
+            LoginResult login = SignIn(baseUrl, creds, askMfaCode);
             if (login.Status != LoginStatus.Success)
                 return Fail("Inloggningen misslyckades: " + login.Message);
-            log("Inloggad. Laddar upp " + days.Count + " dagar med ringdata...");
+            log("Inloggad. Laddar upp " + ringDays.Count + " dagar med ringdata...");
 
             try
             {
-                UploadResult upload = UploadDays(baseUrl, HaaleDailyAggregator.ToJson(days, db.Device));
-                if (!upload.Success)
-                    return Fail("Uppladdningen misslyckades: " + upload.Message);
-                string msg = "Molnsynk klar: " + upload.Days + " dagar sparade i RoburformaAI";
-                if (upload.Skipped > 0)
-                    msg += " (" + upload.Skipped + " dagar hoppades över)";
-                return new RoburFormaSyncResult { Success = true, IsPlaceholder = false, Message = msg + "." };
+                int totalDays = 0;
+                int totalSkipped = 0;
+                int totalConflicts = 0;
+
+                foreach (var batch in BatchDays(ringDays, MaxDaysPerRequest))
+                {
+                    log("Skickar " + batch.Count + " dagar (" + batch[0].Date + " till "
+                        + batch[batch.Count - 1].Date + ")...");
+                    UploadResult upload = UploadBatch(baseUrl, batch, db.Device, db.Battery, db.LastSyncedAt, creds, askMfaCode, log, true);
+                    if (!upload.Success)
+                        return Fail("Uppladdningen misslyckades: " + upload.Message);
+
+                    log("  Servern: " + upload.Days + " dagar sparade, " + upload.Skipped
+                        + " överhoppade, " + upload.Conflicts + " konflikter.");
+                    totalDays += upload.Days;
+                    totalSkipped += upload.Skipped;
+                    totalConflicts += upload.Conflicts;
+                }
+
+                string msg = "Molnsynk klar: " + totalDays + " dagar sparade i RoburformaAI";
+                if (totalSkipped > 0)
+                    msg += " (" + totalSkipped + " dagar hoppades över)";
+                msg += ".";
+                if (totalConflicts > 0)
+                    msg += " " + totalConflicts + " värden skiljer sig från Garmin. Välj vilken enhet som ska gälla i RoburformaAI under Datakällor.";
+                return new RoburFormaSyncResult { Success = true, IsPlaceholder = false, Message = msg };
             }
             finally
             {
                 Logout(baseUrl);
                 log("Utloggad från " + baseUrl + ".");
             }
+        }
+
+        private LoginResult SignIn(string baseUrl, RoburFormaCredentials creds, Func<string> askMfaCode)
+        {
+            LoginResult login = Login(baseUrl, creds.Email, creds.Password);
+            if (login.Status == LoginStatus.MfaRequired)
+            {
+                string code = askMfaCode != null ? askMfaCode() : null;
+                if (string.IsNullOrWhiteSpace(code))
+                    return new LoginResult { Status = LoginStatus.Failed, Message = "Tvåfaktorskod krävs." };
+                login = VerifyMfa(baseUrl, login.ChallengeId, code);
+            }
+            return login;
+        }
+
+        /// <summary>Delar upp dagarna i anrop om högst maxDays dagar (API:t tillåter 31).</summary>
+        internal static List<List<RingDay>> BatchDays(List<RingDay> days, int maxDays)
+        {
+            var batches = new List<List<RingDay>>();
+            if (days == null || maxDays <= 0)
+                return batches;
+
+            for (int i = 0; i < days.Count; i += maxDays)
+                batches.Add(days.GetRange(i, Math.Min(maxDays, days.Count - i)));
+            return batches;
+        }
+
+        /// <summary>
+        /// Skickar en batch. Hanterar 401 (logga in igen och skicka om), 413 (dela upp),
+        /// 429/5xx (vänta och försök igen) samt för stora JSON-payloads.
+        /// </summary>
+        private UploadResult UploadBatch(string baseUrl, List<RingDay> batch, DeviceInfoData device,
+            BatteryData battery, string lastSyncedAt,
+            RoburFormaCredentials creds, Func<string> askMfaCode, Action<string> log, bool canRelogin)
+        {
+            string json = HaaleDailyAggregator.ToJson(batch, device, battery, lastSyncedAt);
+            if (batch.Count > 1 && Encoding.UTF8.GetByteCount(json) > MaxBytesPerRequest)
+                return UploadSplit(baseUrl, batch, device, battery, lastSyncedAt, creds, askMfaCode, log, canRelogin);
+
+            int attempt = 0;
+            while (true)
+            {
+                UploadResult upload = UploadDays(baseUrl, json);
+                if (upload.Success)
+                    return upload;
+
+                if (upload.StatusCode == 401 && canRelogin)
+                {
+                    LoginResult login = SignIn(baseUrl, creds, askMfaCode);
+                    if (login.Status != LoginStatus.Success)
+                        return upload;
+                    canRelogin = false;
+                    attempt = 0;
+                    log("Sessionen har gått ut, loggar in igen och skickar om...");
+                    continue;
+                }
+
+                if (upload.StatusCode == 413 && batch.Count > 1)
+                    return UploadSplit(baseUrl, batch, device, battery, lastSyncedAt, creds, askMfaCode, log, canRelogin);
+
+                if (IsRetryable(upload.StatusCode) && attempt < RetryDelays.Length)
+                {
+                    log("Servern svarade " + upload.StatusCode + DescribeResponse(upload.ResponseBody)
+                        + ", försöker igen...");
+                    _delay(RetryDelays[attempt]);
+                    attempt++;
+                    continue;
+                }
+
+                return upload;
+            }
+        }
+
+        private UploadResult UploadSplit(string baseUrl, List<RingDay> batch, DeviceInfoData device,
+            BatteryData battery, string lastSyncedAt,
+            RoburFormaCredentials creds, Func<string> askMfaCode, Action<string> log, bool canRelogin)
+        {
+            int mid = batch.Count / 2;
+            UploadResult first = UploadBatch(baseUrl, batch.GetRange(0, mid), device, battery, lastSyncedAt, creds, askMfaCode, log, canRelogin);
+            if (!first.Success)
+                return first;
+
+            UploadResult second = UploadBatch(baseUrl, batch.GetRange(mid, batch.Count - mid), device, battery, lastSyncedAt, creds, askMfaCode, log, canRelogin);
+            if (!second.Success)
+                return second;
+
+            return new UploadResult
+            {
+                Success = true,
+                Days = first.Days + second.Days,
+                Skipped = first.Skipped + second.Skipped,
+                Conflicts = first.Conflicts + second.Conflicts,
+                StatusCode = second.StatusCode,
+                Message = "Uppladdning klar.",
+            };
+        }
+
+        private static bool IsRetryable(int statusCode)
+        {
+            return statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
+        }
+
+        /// <summary>Kortar serverns svarsbody så att felorsaken syns i loggen utan att spamma den.</summary>
+        private static string DescribeResponse(string body)
+        {
+            if (string.IsNullOrEmpty(body))
+                return "";
+
+            string flat = body.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (flat.Length > 400)
+                flat = flat.Substring(0, 400) + "…";
+            return ": " + flat;
         }
 
         private static RoburFormaSyncResult Fail(string message)
@@ -322,6 +492,7 @@ namespace HaaleSync.Gui
             public int StatusCode;
             public string Error;
             public string SessionCookie;
+            public string Text;
             public Dictionary<string, object> Json;
 
             public object Field(string name)
@@ -368,6 +539,7 @@ namespace HaaleSync.Gui
                 Ok = response.IsSuccessStatusCode,
                 StatusCode = (int)response.StatusCode,
                 SessionCookie = ReadSessionCookie(response),
+                Text = text,
             };
             try
             {

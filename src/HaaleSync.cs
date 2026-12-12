@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using HaaleSync.Gui;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
@@ -16,7 +17,7 @@ using Windows.Storage.Streams;
 namespace HaaleSync
 {
 
-    class Program
+    public static class HaaleRingSync
     {
         const string SMALL_SVC_UUID = "6e40fff0-b5a3-f393-e0a9-e50e24dcca9e";
         const string SMALL_TX_UUID  = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
@@ -76,17 +77,7 @@ namespace HaaleSync
 
         static ushort Crc16Modbus(byte[] data, int offset, int len)
         {
-            ushort crc = 0xFFFF;
-            for (int i = offset; i < offset + len; i++)
-            {
-                crc ^= data[i];
-                for (int j = 0; j < 8; j++)
-                {
-                    if ((crc & 1) != 0) crc = (ushort)((crc >> 1) ^ 0xA001);
-                    else crc >>= 1;
-                }
-            }
-            return crc;
+            return BigFrameValidator.Crc16Modbus(data, offset, len);
         }
 
         static byte[] MakeBigCmd(byte dataId, params byte[] payload)
@@ -96,7 +87,7 @@ namespace HaaleSync
             pkt[1] = dataId;
             pkt[2] = (byte)(payload.Length & 0xFF);
             pkt[3] = (byte)((payload.Length >> 8) & 0xFF);
-            ushort crc = Crc16Modbus(payload, 0, payload.Length);
+            ushort crc = BigFrameValidator.Crc16Modbus(payload, 0, payload.Length);
             pkt[4] = (byte)(crc & 0xFF);
             pkt[5] = (byte)((crc >> 8) & 0xFF);
             Array.Copy(payload, 0, pkt, 6, payload.Length);
@@ -117,12 +108,6 @@ namespace HaaleSync
         {
             string hex = addr.ToString("X12");
             return string.Join(":", Enumerable.Range(0, 6).Select(i => hex.Substring(i * 2, 2)));
-        }
-
-        static ulong ParseMac(string mac)
-        {
-            string clean = mac.Replace(":", "").Replace("-", "").Trim();
-            return Convert.ToUInt64(clean, 16);
         }
 
         class ScanHit
@@ -171,21 +156,26 @@ namespace HaaleSync
                 .ToList();
         }
 
-        static ulong? FindHaaleRing(int seconds)
+        static ulong? FindHaaleRing(int seconds, Action<string> log)
         {
-            Console.WriteLine("Söker efter HAALE II via Bluetooth (" + seconds + "s)...");
+            log("Söker efter HAALE II via Bluetooth (" + seconds + "s)...");
             var hits = ScanBle(seconds);
-            var match = hits.FirstOrDefault(h =>
-                h.Name.IndexOf("HAALE", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                h.Name.IndexOf("R02", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                h.Name.IndexOf("R06", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                h.Name.IndexOf("R09", StringComparison.OrdinalIgnoreCase) >= 0);
+            var match = hits.FirstOrDefault(h => RingSelection.IsHaaleCandidate(
+                new RingCandidate
+                {
+                    Name = h.Name ?? "",
+                    MacAddress = FormatMac(h.Address),
+                    Rssi = h.Rssi,
+                    ServiceUuids = h.ServiceUuids,
+                }, null));
 
             if (match != null)
             {
-                Console.WriteLine("Hittade: " + match.Name + " (" + FormatMac(match.Address) + ", RSSI " + match.Rssi + " dBm)");
+                log("Hittade: " + match.Name + " (" + FormatMac(match.Address) + ", RSSI " + match.Rssi + " dBm)");
                 return match.Address;
             }
+
+            log("Såg " + hits.Count + " BLE-enheter, men ingen med HAALE-namn eller HAALE-tjänst.");
             return null;
         }
 
@@ -207,8 +197,15 @@ namespace HaaleSync
                     throw new Exception("Kunde inte ansluta till BLE-enheten " + FormatMac(addr));
 
                 var svcsRes = Await(Device.GetGattServicesAsync(BluetoothCacheMode.Uncached));
+                // "Unreachable" är ofta tillfälligt (ringen sover eller hann inte svara).
+                for (int attempt = 0; attempt < 2 && svcsRes.Status == GattCommunicationStatus.Unreachable; attempt++)
+                {
+                    Thread.Sleep(1500);
+                    svcsRes = Await(Device.GetGattServicesAsync(BluetoothCacheMode.Uncached));
+                }
                 if (svcsRes.Status != GattCommunicationStatus.Success)
-                    throw new Exception("Kunde inte läsa GATT-tjänster: " + svcsRes.Status);
+                    throw new Exception("Kunde inte läsa GATT-tjänster: " + svcsRes.Status
+                        + ". Ringen svarade inte – kontrollera att den är nära, laddad och inte ansluten till mobilen.");
 
                 foreach (var s in svcsRes.Services)
                 {
@@ -494,10 +491,10 @@ namespace HaaleSync
                 int timeIdx = p[4];
                 if (month < 1 || month > 12 || day < 1 || day > 31 || timeIdx > 95) continue;
 
-                int calories = p[7] | (p[8] << 8);
+                int caloriesRaw = p[7] | (p[8] << 8);
                 int steps = p[9] | (p[10] << 8);
                 int distance = p[11] | (p[12] << 8);
-                if (steps == 0 && calories == 0 && distance == 0) continue;
+                if (steps == 0 && caloriesRaw == 0 && distance == 0) continue;
 
                 DateTime dt;
                 try { dt = new DateTime(year, month, day).AddMinutes(timeIdx * 15); }
@@ -511,19 +508,30 @@ namespace HaaleSync
                     Time = dt.ToString("HH:mm"),
                     TimeIndex = timeIdx,
                     Steps = steps,
-                    Calories = calories,
+                    Calories = RingValueNormalization.ActiveCaloriesFromRing(caloriesRaw),
                     DistanceMeters = distance
                 };
             }
         }
 
-        static void ParseBigTemperature(byte[] frame, DateTime todayLocal, Dictionary<string, MetricSample> target)
+        static void WarnAboutInvalidBigFrame(string label, byte[] frame, Action<string> log)
+        {
+            if (log == null || frame == null || frame.Length == 0)
+                return;
+            log("  Varning: " + label + "-ramen är ofullständig eller har fel CRC ("
+                + frame.Length + " byte) och hoppades över.");
+        }
+
+        static void ParseBigTemperature(byte[] frame, DateTime todayLocal, Dictionary<string, MetricSample> target, Action<string> log = null)
         {
             // Frame: BC 25 <lenLE 2B> <crcLE 2B> <payload>
             // Payload: blocks of 50 bytes -> [0]=daysAgo, [1]=intervalMin(0x1E=30), [2..49]=48 readings
-            if (frame == null || frame.Length < 8 || frame[0] != 0xBC || frame[1] != 0x25) return;
-            int payloadLen = frame[2] | (frame[3] << 8);
-            if (frame.Length < 6 + payloadLen) payloadLen = frame.Length - 6;
+            int payloadLen;
+            if (!BigFrameValidator.TryGetPayloadLength(frame, 0x25, out payloadLen))
+            {
+                WarnAboutInvalidBigFrame("hudtemperatur (0x25)", frame, log);
+                return;
+            }
 
             int pos = 6;
             while (pos + 2 <= 6 + payloadLen)
@@ -556,14 +564,17 @@ namespace HaaleSync
             }
         }
 
-        static void ParseBigSpO2(byte[] frame, DateTime todayLocal, Dictionary<string, MetricSample> target)
+        static void ParseBigSpO2(byte[] frame, DateTime todayLocal, Dictionary<string, MetricSample> target, Action<string> log = null)
         {
             // Frame: BC 2A <lenLE 2B> <crcLE 2B> <payload>
             // Payload: [0]=daysCount, then per day: [0]=daysAgo, [1..48]=48 values (min/max per hour or 30-min slots)
-            if (frame == null || frame.Length < 8 || frame[0] != 0xBC || frame[1] != 0x2A) return;
-            int payloadLen = frame[2] | (frame[3] << 8);
+            int payloadLen;
+            if (!BigFrameValidator.TryGetPayloadLength(frame, 0x2A, out payloadLen))
+            {
+                WarnAboutInvalidBigFrame("SpO2 (0x2A)", frame, log);
+                return;
+            }
             if (payloadLen <= 1) return;
-            if (frame.Length < 6 + payloadLen) payloadLen = frame.Length - 6;
 
             int pos = 6;
             // Some firmwares prefix with daysCount byte if (payloadLen - 1) % 49 == 0
@@ -604,14 +615,17 @@ namespace HaaleSync
             }
         }
 
-        static void ParseBigSleep(byte[] frame, DateTime todayLocal, Dictionary<string, SleepNight> target)
+        static void ParseBigSleep(byte[] frame, DateTime todayLocal, Dictionary<string, SleepNight> target, Action<string> log = null)
         {
             // Frame: BC 27 <lenLE 2B> <crcLE 2B> <payload>
             // Payload: [0]=sleepDaysCount, then per day: [0]=daysAgo, [1]=curDayBytes, [2..3]=startMinLE, [4..5]=endMinLE, then (stage, durationMin) pairs
-            if (frame == null || frame.Length < 8 || frame[0] != 0xBC || frame[1] != 0x27) return;
-            int payloadLen = frame[2] | (frame[3] << 8);
+            int payloadLen;
+            if (!BigFrameValidator.TryGetPayloadLength(frame, 0x27, out payloadLen))
+            {
+                WarnAboutInvalidBigFrame("sömn (0x27)", frame, log);
+                return;
+            }
             if (payloadLen <= 1) return;
-            if (frame.Length < 6 + payloadLen) payloadLen = frame.Length - 6;
 
             int daysCount = frame[6];
             int pos = 7;
@@ -631,6 +645,18 @@ namespace HaaleSync
                     RawHex = BitConverter.ToString(frame, blockStart, Math.Min(curLen + 2, 6 + payloadLen - blockStart))
                 };
 
+                // 4 header bytes: [pos..pos+1]=startMinLE (bedtime), [pos+2..pos+3]=endMinLE (wake time)
+                if (curLen >= 4)
+                {
+                    int startMin = frame[pos] | (frame[pos + 1] << 8);
+                    int endMin = frame[pos + 2] | (frame[pos + 3] << 8);
+                    if (startMin >= 0 && startMin < 1440 && endMin >= 0 && endMin < 1440 && (startMin != 0 || endMin != 0))
+                    {
+                        night.Bedtime = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", startMin / 60, startMin % 60);
+                        night.WakeTime = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", endMin / 60, endMin % 60);
+                    }
+                }
+
                 // Skip 4 header bytes (start/end minute offsets) if present, then read (stage, minutes) pairs
                 int segPos = pos + 4;
                 int segEnd = pos + curLen;
@@ -641,11 +667,11 @@ namespace HaaleSync
                     segPos += 2;
                     if (mins <= 0) continue;
                     night.Segments.Add(new SleepSegment { Stage = SleepStageName(stage), StageCode = stage, DurationMinutes = mins });
-                    night.TotalMinutes += mins;
-                    if (stage == 2) night.LightMinutes += mins;
-                    else if (stage == 3) night.DeepMinutes += mins;
-                    else if (stage == 4) night.RemMinutes += mins;
-                    else if (stage == 5) night.AwakeMinutes += mins;
+                    // total_min är faktisk sovtid (djup + lätt + REM) och ska inte inkludera vaken tid.
+                    if (stage == 2) { night.LightMinutes += mins; night.TotalMinutes += mins; }
+                    else if (stage == 3) { night.DeepMinutes += mins; night.TotalMinutes += mins; }
+                    else if (stage == 4) { night.RemMinutes += mins; night.TotalMinutes += mins; }
+                    else if (stage == 5) { night.AwakeMinutes += mins; }
                 }
 
                 target[night.Date] = night;
@@ -931,7 +957,7 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
 
         // --- Commands ---
 
-        static void RunSync(ulong addr, int days, string baseDir, bool openDashboard)
+        static void RunSync(ulong addr, int days, string baseDir, Action<string> log)
         {
             string dataDir = Path.Combine(baseDir, "data");
             Directory.CreateDirectory(dataDir);
@@ -942,12 +968,11 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
             var db = LoadDatabase(dbPath);
             var rawDump = new Dictionary<string, object>();
             var nowLocal = DateTime.Now;
-            var todayUtc = DateTime.UtcNow.Date;
 
-            Console.WriteLine("Ansluter till HAALE II (" + FormatMac(addr) + ")...");
+            log("Ansluter till HAALE II (" + FormatMac(addr) + ")...");
             using (var ble = new BleSession(addr))
             {
-                Console.WriteLine("Ansluten till: " + ble.Device.Name);
+                log("Ansluten till: " + ble.Device.Name);
 
                 // 1. Device Information
                 db.Device = ble.ReadDeviceInfo(addr);
@@ -958,7 +983,7 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                     if (p.Length >= 16 && p[0] == 0x93 && p[1] >= 32)
                         db.Device.CapabilitiesVersion = Encoding.ASCII.GetString(p, 1, 14).TrimEnd('\0');
                 }
-                Console.WriteLine("  Enhet:    " + db.Device.Name + " | HW: " + db.Device.HardwareRevision + " | FW: " + db.Device.FirmwareRevision);
+                log("  Enhet:    " + db.Device.Name + " | HW: " + db.Device.HardwareRevision + " | FW: " + db.Device.FirmwareRevision);
 
                 // 2. Battery
                 var batPkts = ble.SendSmall(MakeSmallCmd(0x03));
@@ -972,7 +997,7 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                         Charging = bp[2] == 1,
                         MeasuredAt = nowLocal.ToString("yyyy-MM-ddTHH:mm:ss")
                     };
-                    Console.WriteLine("  Batteri:  " + db.Battery.Percent + "% (" + (db.Battery.Charging ? "Laddar" : "Ej på laddning") + ")");
+                    log("  Batteri:  " + db.Battery.Percent + "% (" + (db.Battery.Charging ? "Laddar" : "Ej på laddning") + ")");
                 }
 
                 // 3. Settings
@@ -1007,7 +1032,7 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                     RawStressSettings = stS != null ? BitConverter.ToString(stS) : "",
                     RawHrvSettings = hvS != null ? BitConverter.ToString(hvS) : ""
                 };
-                Console.WriteLine("  Mätning:  HR=" + (db.Settings.HeartRateEnabled ? "På/" + db.Settings.HeartRateIntervalMin + "m" : "Av")
+                log("  Mätning:  HR=" + (db.Settings.HeartRateEnabled ? "På/" + db.Settings.HeartRateIntervalMin + "m" : "Av")
                     + " | SpO2=" + (db.Settings.SpO2Enabled ? "På/" + db.Settings.SpO2IntervalMin + "m" : "Av")
                     + " | Stress=" + (db.Settings.StressEnabled ? "På" : "Av")
                     + " | HRV=" + (db.Settings.HrvEnabled ? "På" : "Av"));
@@ -1017,12 +1042,12 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                 rawDump["today_summary_0x48"] = sumPkts.Select(x => BitConverter.ToString(x)).ToList();
 
                 // 5. Daily logs across requested days
-                Console.WriteLine("Hämtar historik för senaste " + days + " dagarna...");
+                log("Hämtar historik för senaste " + days + " dagarna...");
                 for (int d = 0; d < days; d++)
                 {
                     var localDay = nowLocal.Date.AddDays(-d);
-                    var utcDay = todayUtc.AddDays(-d);
-                    uint ts = (uint)(utcDay - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                    // Ringen arbetar med lokal tid, så dagens lokala midnatt skickas som startpunkt.
+                    uint ts = (uint)(localDay - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Unspecified)).TotalSeconds;
 
                     // Heart rate (0x15)
                     var hrPkts = ble.SendSmall(MakeSmallCmd(0x15,
@@ -1047,18 +1072,18 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
                 }
 
                 // 6. Big Data: Sleep (0x27), SpO2 (0x2A), Temperature (0x25)
-                Console.WriteLine("Hämtar Big Data (sömn, SpO2, hudtemperatur)...");
+                log("Hämtar Big Data (sömn, SpO2, hudtemperatur)...");
                 var sleepFrame = ble.SendBigAndReassemble(0x27);
                 rawDump["big_sleep_0x27"] = BitConverter.ToString(sleepFrame);
-                ParseBigSleep(sleepFrame, nowLocal, db.Sleep);
+                ParseBigSleep(sleepFrame, nowLocal, db.Sleep, log);
 
                 var spo2Frame = ble.SendBigAndReassemble(0x2A);
                 rawDump["big_spo2_0x2A"] = BitConverter.ToString(spo2Frame);
-                ParseBigSpO2(spo2Frame, nowLocal, db.SpO2);
+                ParseBigSpO2(spo2Frame, nowLocal, db.SpO2, log);
 
                 var tempFrame = ble.SendBigAndReassemble(0x25);
                 rawDump["big_temp_0x25"] = BitConverter.ToString(tempFrame);
-                ParseBigTemperature(tempFrame, nowLocal, db.SkinTemperature);
+                ParseBigTemperature(tempFrame, nowLocal, db.SkinTemperature, log);
 
                 db.LastSyncedAt = nowLocal.ToString("yyyy-MM-dd HH:mm:ss");
             }
@@ -1077,179 +1102,114 @@ renderMetricTable('spo2Box', spo2List, '%', 'var(--accent)');
             WriteSleepCsv(Path.Combine(dataDir, "sleep.csv"), db.Sleep);
             GenerateDashboardHtml(dashPath, db);
 
-            Console.WriteLine();
-            Console.WriteLine("=== Synkronisering klar ===");
-            Console.WriteLine("  Pulsmätningar:       " + db.HeartRate.Count);
-            Console.WriteLine("  Stressmätningar:     " + db.Stress.Count);
-            Console.WriteLine("  HRV-mätningar:       " + db.Hrv.Count);
-            Console.WriteLine("  Temperaturmätningar: " + db.SkinTemperature.Count);
-            Console.WriteLine("  SpO2-mätningar:      " + db.SpO2.Count);
-            Console.WriteLine("  Stegintervall:       " + db.Steps.Count);
-            Console.WriteLine("  Sömnnätter:          " + db.Sleep.Count);
-            Console.WriteLine("  Sparat i:            " + dataDir);
-            Console.WriteLine("  Dashboard:           " + dashPath);
-
-            if (openDashboard)
-                System.Diagnostics.Process.Start(dashPath);
+            log("=== Synkronisering klar ===");
+            log("  Pulsmätningar:       " + db.HeartRate.Count);
+            log("  Stressmätningar:     " + db.Stress.Count);
+            log("  HRV-mätningar:       " + db.Hrv.Count);
+            log("  Temperaturmätningar: " + db.SkinTemperature.Count);
+            log("  SpO2-mätningar:      " + db.SpO2.Count);
+            log("  Stegintervall:       " + db.Steps.Count);
+            log("  Sömnnätter:          " + db.Sleep.Count);
+            log("  Sparat i:            " + dataDir);
+            log("  Dashboard:           " + dashPath);
         }
 
-        static void RunSetTime(ulong addr)
+        public static bool Scan(Action<string> log)
         {
-            var now = DateTime.Now;
-            byte[] cmd = MakeSmallCmd(0x01,
-                ToBcd(now.Year % 100),
-                ToBcd(now.Month),
-                ToBcd(now.Day),
-                ToBcd(now.Hour),
-                ToBcd(now.Minute),
-                ToBcd(now.Second),
-                0x01); // 0x01 = Swedish/English language flag default
+            Action<string> safeLog = log ?? delegate { };
+            var hits = ScanBle(8);
+            safeLog("Hittade " + hits.Count + " BLE-enheter:");
+            foreach (var h in hits)
+                safeLog(string.Format("  {0}  {1,-22}  {2,4} dBm", FormatMac(h.Address), h.Name, h.Rssi));
+            return true;
+        }
 
-            using (var ble = new BleSession(addr))
+        /// <summary>
+        /// Skannar och returnerar alla närliggande HAALE-ringar så att användaren kan välja
+        /// vilken ring som ska synkas. Starkaste signal först.
+        /// </summary>
+        public static List<RingCandidate> ScanForHaaleRings(Action<string> log)
+        {
+            return ScanForHaaleRings(log, null);
+        }
+
+        /// <summary>
+        /// Skannar och returnerar alla närliggande HAALE-ringar. Även en ring som annonserar
+        /// utan namn hittas via ringens BLE-tjänster eller den MAC-adress som redan sparats.
+        /// </summary>
+        public static List<RingCandidate> ScanForHaaleRings(Action<string> log, string baseDir)
+        {
+            Action<string> safeLog = log ?? delegate { };
+            safeLog("Söker efter HAALE-ringar via Bluetooth (8s)...");
+
+            var hits = ScanBle(8);
+            string saved = RingSelection.GetSelectedRing(baseDir);
+            var candidates = hits
+                .Select(h => new RingCandidate
+                {
+                    Name = h.Name ?? "",
+                    MacAddress = FormatMac(h.Address),
+                    Rssi = h.Rssi,
+                    ServiceUuids = h.ServiceUuids,
+                })
+                .ToList();
+
+            var rings = RingSelection.FilterHaaleRings(candidates, saved);
+            if (rings.Count == 0)
             {
-                var resp = ble.SendSmall(cmd);
-                Console.WriteLine("Satte ringens klocka till " + now.ToString("yyyy-MM-dd HH:mm:ss"));
-                foreach (var r in resp) Console.WriteLine("  Svar: " + BitConverter.ToString(r));
+                safeLog("Hittade inga HAALE-ringar bland " + hits.Count + " BLE-enheter.");
+                bool savedWasSeen = !string.IsNullOrEmpty(saved)
+                    && candidates.Any(c => string.Equals(c.MacAddress, saved, StringComparison.OrdinalIgnoreCase));
+
+                if (savedWasSeen)
+                    safeLog("Den valda ringen (" + saved + ") sågs men annonserar inget HAALE-namn. Använd Synka nu, som ansluter direkt till den sparade adressen.");
+                else if (hits.Count == 0)
+                    safeLog("Skanningen såg inga BLE-enheter alls. Kontrollera att Bluetooth är på. Om ringen nyligen var ansluten kan Windows hålla kvar anslutningen – stäng av och på Bluetooth eller starta om ringen.");
+                else
+                    safeLog("Kontrollera att ringen är inom räckvidd, laddad och inte är ansluten till mobilen.");
+                return rings;
             }
+
+            safeLog("Hittade " + rings.Count + " HAALE-ring(ar):");
+            foreach (var ring in rings)
+                safeLog("  " + ring.DisplayText);
+            return rings;
         }
 
-        static void RunBlink(ulong addr)
+        public static bool Sync(string baseDir, int days, Action<string> log)
         {
-            using (var ble = new BleSession(addr))
+            Action<string> safeLog = log ?? delegate { };
+            ulong? addr = null;
+
+            string saved = RingSelection.GetSelectedRing(baseDir);
+            if (!string.IsNullOrEmpty(saved))
             {
-                var resp = ble.SendSmall(MakeSmallCmd(0x10));
-                Console.WriteLine("Skickade blink-kommando (0x10) till " + ble.Device.Name + "!");
-                foreach (var r in resp) Console.WriteLine("  Svar: " + BitConverter.ToString(r));
+                ulong parsed;
+                if (RingSelection.TryParseMac(saved, out parsed))
+                {
+                    addr = parsed;
+                }
+                else
+                {
+                    safeLog("Tidigare sparad ringadress (" + saved + ") är ogiltig och tas bort, söker ny ring...");
+                    try { RingSelection.ClearSelectedRing(baseDir); }
+                    catch { }
+                }
             }
-        }
 
-        static void RunLiveMeasurement(ulong addr, byte type, string label, int seconds)
-        {
-            // 0x69: byte1 = type (0x01=HR, 0x03=SpO2), byte2 = action (0x01=start, 0x02=continue, 0x03=stop)
-            using (var ble = new BleSession(addr))
+            if (!addr.HasValue)
             {
-                Console.WriteLine("Startar live-mätning (" + label + ") i " + seconds + "s. Håll ringen på fingret...");
-                var startResp = ble.SendSmall(MakeSmallCmd(0x69, type, 0x01), 1500, 500);
-                foreach (var r in startResp) PrintLivePacket(label, r);
-
-                for (int i = 0; i < seconds / 3; i++)
-                {
-                    var cont = ble.SendSmall(MakeSmallCmd(0x69, type, 0x02), 2500, 600);
-                    foreach (var r in cont) PrintLivePacket(label, r);
-                }
-
-                ble.SendSmall(MakeSmallCmd(0x6A, type, 0x00), 400, 200);
-                Console.WriteLine("Avslutade live-mätning.");
-            }
-        }
-
-        static void PrintLivePacket(string label, byte[] r)
-        {
-            if (r.Length < 4 || r[0] != 0x69) return;
-            int val = r[3];
-            Console.WriteLine("  [" + DateTime.Now.ToString("HH:mm:ss") + "] " + label + ": " + (val > 0 ? val.ToString() : "mäter...") + " (rå: " + BitConverter.ToString(r) + ")");
-        }
-
-        static void PrintUsage()
-        {
-            Console.WriteLine("HAALE II Sync App");
-            Console.WriteLine("Användning:");
-            Console.WriteLine("  HaaleSync.exe sync [--address MAC] [--days 7] [--open]");
-            Console.WriteLine("  HaaleSync.exe scan");
-            Console.WriteLine("  HaaleSync.exe set-time [--address MAC]");
-            Console.WriteLine("  HaaleSync.exe blink [--address MAC]");
-            Console.WriteLine("  HaaleSync.exe live-hr [--address MAC]");
-            Console.WriteLine("  HaaleSync.exe live-spo2 [--address MAC]");
-        }
-
-        static int Main(string[] args)
-        {
-            try
-            {
-                string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "sync";
-                string macArg = null;
-                int days = 7;
-                bool openDash = false;
-
-                for (int i = 1; i < args.Length; i++)
-                {
-                    if ((args[i] == "--address" || args[i] == "-a") && i + 1 < args.Length)
-                        macArg = args[++i];
-                    else if ((args[i] == "--days" || args[i] == "-d") && i + 1 < args.Length)
-                        int.TryParse(args[++i], out days);
-                    else if (args[i] == "--open")
-                        openDash = true;
-                }
-
-                if (cmd == "help" || cmd == "--help" || cmd == "-h")
-                {
-                    PrintUsage();
-                    return 0;
-                }
-
-                if (cmd == "scan")
-                {
-                    var hits = ScanBle(8);
-                    Console.WriteLine("Hittade " + hits.Count + " BLE-enheter:");
-                    foreach (var h in hits)
-                        Console.WriteLine(string.Format("  {0}  {1,-22}  {2,4} dBm", FormatMac(h.Address), h.Name, h.Rssi));
-                    return 0;
-                }
-
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                string cfgPath = Path.Combine(baseDir, "ring_address.txt");
-                ulong? addr = null;
-
-                if (!string.IsNullOrEmpty(macArg))
-                {
-                    addr = ParseMac(macArg);
-                }
-                else if (File.Exists(cfgPath))
-                {
-                    string saved = File.ReadAllText(cfgPath).Trim();
-                    if (!string.IsNullOrEmpty(saved)) addr = ParseMac(saved);
-                }
-
+                addr = FindHaaleRing(8, safeLog);
                 if (!addr.HasValue)
                 {
-                    addr = FindHaaleRing(8);
-                    if (!addr.HasValue)
-                    {
-                        Console.WriteLine("Hittade ingen HAALE II-ring. Kontrollera att den inte är ansluten till mobilen eller ange --address MAC.");
-                        return 1;
-                    }
+                    safeLog("Hittade ingen HAALE II-ring. Kontrollera att den inte är ansluten till mobilen.");
+                    return false;
                 }
-
-                File.WriteAllText(cfgPath, FormatMac(addr.Value));
-
-                switch (cmd)
-                {
-                    case "sync":
-                        RunSync(addr.Value, Math.Max(1, Math.Min(days, 14)), baseDir, openDash);
-                        break;
-                    case "set-time":
-                        RunSetTime(addr.Value);
-                        break;
-                    case "blink":
-                        RunBlink(addr.Value);
-                        break;
-                    case "live-hr":
-                        RunLiveMeasurement(addr.Value, 0x01, "Puls (BPM)", 24);
-                        break;
-                    case "live-spo2":
-                        RunLiveMeasurement(addr.Value, 0x03, "SpO2 (%)", 30);
-                        break;
-                    default:
-                        PrintUsage();
-                        return 1;
-                }
-                return 0;
             }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine("Fel: " + ex.Message);
-                return 1;
-            }
+
+            RingSelection.SaveSelectedRing(baseDir, FormatMac(addr.Value));
+            RunSync(addr.Value, Math.Max(1, Math.Min(days, 14)), baseDir, safeLog);
+            return true;
         }
     }
 }
