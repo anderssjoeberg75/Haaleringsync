@@ -37,6 +37,8 @@ I gränssnittet kan du:
 
 Den lokala översikten skapas som `dashboard.html` vid varje synk och kan öppnas direkt i webbläsaren.
 
+**Sök ring (BLE)** skannar efter alla HAALE-ringar i närheten och visar dem i en lista (namn, MAC och signalstyrka). Ringen du väljer sparas i `ring_address.txt` och är den som synkas med **Synka nu**.
+
 ### Molnsynk till RoburformaAI
 
 **Synka nu** gör två steg:

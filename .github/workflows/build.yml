@@ -1,0 +1,42 @@
+name: Bygg och testa
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kör enhetstester
+        shell: powershell
+        run: .\tests\run-tests.ps1
+
+      - name: Bygg HaaleSync.exe
+        shell: powershell
+        run: .\build.ps1
+
+      - name: Ladda upp HaaleSync.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: HaaleSync-exe
+          path: HaaleSync.exe
+
+      - name: Publicera release (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" HaaleSync.exe \
+            --title "HAALE II Sync ($tag)" \
+            --notes "Automatiskt bygge från main, commit ${GITHUB_SHA::7}." \
+            --target "$GITHUB_SHA"
